@@ -2081,7 +2081,10 @@ void platform_set_echo_reference(struct audio_device *adev, bool enable,
     }
 
     if (enable) {
-        if (!voice_extn_is_compress_voip_supported()) {
+        /* PCM fallback still needs its VoIP reference when compressed VoIP
+         * is enabled globally. Select by the active CVD usecase instead.
+         */
+        if (!voice_extn_compress_voip_is_active(adev)) {
             if (adev->mode == AUDIO_MODE_IN_COMMUNICATION) {
                 strlcat(ec_ref_mixer_path, "-voip", MIXER_PATH_MAX_LENGTH);
                 list_for_each(node, &adev->usecase_list) {

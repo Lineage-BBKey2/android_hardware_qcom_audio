@@ -7600,6 +7600,29 @@ exit:
 
     if (ret != 0) {
         if (in->usecase == USECASE_COMPRESS_VOIP_CALL) {
+            /* athena: a read error here closes the input stream and sets
+             * standby, and the next in_read reopens it - so a persistently
+             * failing pcm_read becomes an endless open/standby loop with a
+             * dead uplink.  That is what a device switch during a compress
+             * VoIP call used to cause (measured 2026-09-13, BT SCO ->
+             * earpiece):
+             *
+             *   VOIP read failed ret=-5  cannot read stream data: I/O error
+             *   VOIP read failed ret=-16 cannot prepare channel: Device or
+             *                            resource busy        (x1479)
+             *
+             * The reroute breaks the running capture, so the first read gets
+             * EIO.  close_input_stream does not close the PCM while the output
+             * stream is still up (voip_stop_call returns early), so the kernel
+             * substream stays RUNNING while tinyalsa now wants to prepare it -
+             * and PREPARE on a running substream is EBUSY, forever.
+             *
+             * Drop the substream back to SETUP so the next cycle can prepare
+             * and start it cleanly. */
+            ALOGW("%s: VOIP read failed ret=%d pcm=%p err=%s", __func__, ret,
+                  in->pcm, in->pcm ? pcm_get_error(in->pcm) : "no pcm");
+            if (in->pcm)
+                pcm_stop(in->pcm);
             pthread_mutex_lock(&adev->lock);
             voice_extn_compress_voip_close_input_stream(&in->stream.common);
             pthread_mutex_unlock(&adev->lock);
@@ -8265,7 +8288,11 @@ int adev_open_output_stream(struct audio_hw_device *dev,
 
     /* Check for VOIP usecase */
     if (is_voip_rx) {
-        if (!voice_extn_is_compress_voip_supported()) {
+        /* athena: if compress VoIP cannot take this config (rate/channels,
+         * or a session already runs at another rate), use the PCM VoIP
+         * path (audio-playback-voip) instead of plain low-latency. */
+        if (!voice_extn_is_compress_voip_supported() ||
+            !voice_extn_compress_voip_is_config_supported(config)) {
             if (out->sample_rate == 8000 || out->sample_rate == 16000 ||
              out->sample_rate == 32000 || out->sample_rate == 48000) {
                 out->channel_mask = config->channel_mask;
@@ -8290,18 +8317,17 @@ int adev_open_output_stream(struct audio_hw_device *dev,
                     ALOGW("%s: frame size is 0 for format %#x", __func__, out->format);
             }
         } else {
-                if ((out->dev->mode == AUDIO_MODE_IN_COMMUNICATION ||
-                    voice_extn_compress_voip_is_active(out->dev)) &&
-                       (voice_extn_compress_voip_is_config_supported(config))) {
-                    ret = voice_extn_compress_voip_open_output_stream(out);
-                    if (ret != 0) {
-                        ALOGE("%s: Compress voip output cannot be opened, error:%d",
-                              __func__, ret);
-                        goto error_open;
-                    }
-                } else {
-                    out->usecase = GET_USECASE_AUDIO_PLAYBACK_PRIMARY(use_db_as_primary);
-                    out->config = GET_PCM_CONFIG_AUDIO_PLAYBACK_PRIMARY(use_db_as_primary);
+                /* athena: the stream carries AUDIO_OUTPUT_FLAG_VOIP_RX, which the
+                 * policy only sets for VOICE_COMMUNICATION usage, so do not gate
+                 * compress VoIP on the audio mode: apps (Telegram) flip the mode
+                 * NORMAL -> IN_COMMUNICATION around re-opening the stream and the
+                 * old fallback to the primary output failed with EEXIST while the
+                 * compress input alone started a half voice session. */
+                ret = voice_extn_compress_voip_open_output_stream(out);
+                if (ret != 0) {
+                    ALOGE("%s: Compress voip output cannot be opened, error:%d",
+                          __func__, ret);
+                    goto error_open;
                 }
         }
     } else if (audio_is_linear_pcm(out->format) &&
@@ -9640,7 +9666,52 @@ static int adev_update_voice_comm_input_stream(struct stream_in *in,
                        config->sample_rate == 48000);
     bool valid_ch = audio_channel_count_from_in_mask(in->channel_mask) == 1;
 
-    if(!voice_extn_is_compress_voip_supported()) {
+    /* athena: keep capture on the same rate as the vocoder session.
+     *
+     * The voip_rx mixPort declares 16000 only, so playback pins the session to
+     * 16 kHz, but "primary input" offers every rate and the client asks for
+     * 48000.  compress_voip_is_config_supported() then refuses the stream
+     * (it insists the rate equals the running session), capture falls back to
+     * the PCM path, and the call ends up split across two paths - usecase 43
+     * downlink against usecase 34 uplink, which deadlock on the shared use
+     * case and kill the microphone.
+     *
+     * Instead of refusing, propose the session rate back to AudioFlinger:
+     * returning BAD_VALUE with a modified config makes AudioHwDevice reopen
+     * the stream with it (AudioHwDevice.cpp:126) and resample for the client.
+     * persist.vendor.audio.voip.force_rate overrides the session rate, which
+     * also covers the case where capture is opened before playback and would
+     * otherwise be the one to fix the session at 48 kHz. */
+    uint32_t voip_rate = (uint32_t)property_get_int32(
+                                 "persist.vendor.audio.voip.force_rate", 0);
+    if (voip_rate != 0 && voip_rate != 8000 && voip_rate != 16000) {
+        ALOGW("%s: ignoring unsupported forced VoIP rate %u", __func__, voip_rate);
+        voip_rate = 0;
+    }
+    if (voip_rate == 0)
+        voip_rate = voice_extn_compress_voip_get_session_rate();
+
+    if (voice_extn_is_compress_voip_supported() && voip_rate != 0 &&
+        voip_rate != config->sample_rate && valid_ch &&
+        voice_extn_compress_voip_is_format_supported(in->format)) {
+        struct audio_config voip_config = *config;
+        voip_config.sample_rate = voip_rate;
+
+        /* Negotiate only an eligible vocoder configuration. If the cap or
+         * session rejects it, preserve the client's PCM capture rate.
+         */
+        if (voice_extn_compress_voip_is_config_supported(&voip_config)) {
+            ALOGD("%s: proposing %u Hz vocoder capture for %u Hz client",
+                  __func__, voip_rate, config->sample_rate);
+            config->sample_rate = voip_rate;
+            return -EINVAL;
+        }
+    }
+
+    /* athena: see adev_open_output_stream - compress VoIP only when the
+     * config is supported, else the PCM VoIP record path. */
+    if(!voice_extn_is_compress_voip_supported() ||
+       !voice_extn_compress_voip_is_config_supported(config)) {
         if (valid_rate && valid_ch) {
         in->usecase = USECASE_AUDIO_RECORD_VOIP;
         in->config = default_pcm_config_voip_copp;

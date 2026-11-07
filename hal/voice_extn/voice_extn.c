@@ -116,6 +116,7 @@ bool compress_voip_pcm_prop_check();
 bool compress_voip_is_active(const struct audio_device *adev);
 bool compress_voip_is_format_supported(audio_format_t format);
 bool compress_voip_is_config_supported(struct audio_config *config);
+uint32_t compress_voip_get_session_rate(void);
 bool compress_voip_is_started(struct audio_device *adev);
 
 static bool is_valid_call_state(int call_state)
@@ -919,6 +920,14 @@ bool voice_extn_compress_voip_is_format_supported(audio_format_t format)
     bool ret = false;
     if (voice_extn_compress_voip_enabled)
         ret = compress_voip_is_format_supported(format);
+    return ret;
+}
+
+uint32_t voice_extn_compress_voip_get_session_rate(void)
+{
+    uint32_t ret = 0;
+    if (voice_extn_compress_voip_enabled)
+        ret = compress_voip_get_session_rate();
     return ret;
 }
 

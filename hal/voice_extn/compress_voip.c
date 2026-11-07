@@ -519,7 +519,14 @@ int compress_voip_close_output_stream(struct audio_stream *stream)
     if (voip_data.out_stream_count > 0) {
         voip_data.out_stream_count--;
         ret = voip_stop_call(adev);
-        voip_data.out_stream = NULL;
+        /* Only drop the cached pointer when the stream being closed is the one
+         * it refers to. AudioFlinger can keep several VoIP output streams alive
+         * at once while a route change is in flight, and clearing this
+         * unconditionally makes voip_start_call() below fail to hand the active
+         * stream to the usecase (see uc_info->stream.out assignments), leaving
+         * the usecase pointing at freed memory. */
+        if (voip_data.out_stream == out)
+            voip_data.out_stream = NULL;
         out->pcm = NULL;
     }
 
@@ -621,15 +628,18 @@ bool compress_voip_is_format_supported(audio_format_t format)
 
 bool compress_voip_is_config_supported(struct audio_config *config)
 {
-    bool ret = false;
+    bool ret = compress_voip_is_format_supported(config->format);
 
-    ret = compress_voip_is_format_supported(config->format);
+    /* Keep the legacy ADSP vocoder on narrow/wide-band speech rates.
+     * Other rates use PCM VoIP; do not enable 32/48 kHz CVD sessions.
+     */
     if (ret) {
-        if ((popcount(config->channel_mask) == 1) &&
-            (config->sample_rate == 8000 || config->sample_rate == 16000 ||
-             config->sample_rate == 32000 || config->sample_rate == 48000))
-            ret = ((voip_data.sample_rate == 0) ? true:
-                    (voip_data.sample_rate == config->sample_rate));
+        if (popcount(config->channel_mask) == 1 &&
+            (config->sample_rate == 8000 || config->sample_rate == 16000) &&
+            config->sample_rate <= (uint32_t)property_get_int32(
+                    "persist.vendor.audio.compr_voip.max_rate", 16000))
+            ret = voip_data.sample_rate == 0 ||
+                  voip_data.sample_rate == config->sample_rate;
         else
             ret = false;
     }
@@ -644,6 +654,14 @@ bool compress_voip_is_started(struct audio_device *adev)
         ret = true;
 
     return ret;
+}
+
+/* athena: the rate the vocoder session is actually running at, 0 when idle.
+ * adev_open_input_stream needs it to negotiate the capture rate down to the
+ * session instead of being pushed onto the PCM path - see audio_hw.c. */
+uint32_t compress_voip_get_session_rate(void)
+{
+    return voip_data.sample_rate;
 }
 
 static int voip_stop_call(struct audio_device *adev)
