@@ -377,6 +377,8 @@ struct platform_data {
     char cvd_version[MAX_CVD_VERSION_STRING_SIZE];
     char snd_card_name[MAX_SND_CARD_STRING_SIZE];
     int max_vol_index;
+    int voice_handset_max_index;
+    bool voice_handset_route;
     int source_mic_type;
     int max_mic_count;
     bool is_dsd_supported;
@@ -3332,6 +3334,14 @@ void *platform_init(struct audio_device *adev)
     property_get("ro.config.vc_call_vol_steps", value, TOSTRING(MAX_VOL_INDEX));
     my_data->max_vol_index = atoi(value);
 
+    /* Optional normal-handset calibration limit, independent of UI steps. */
+    my_data->voice_handset_max_index = property_get_int32(
+            "ro.vendor.audio.voice.earpiece.max_index", -1);
+    if (my_data->voice_handset_max_index <= 0 ||
+        my_data->voice_handset_max_index >= my_data->max_vol_index)
+        my_data->voice_handset_max_index = -1;
+    my_data->voice_handset_route = false;
+
     be_dai_name_table = NULL;
 
     property_get("persist.vendor.audio.dualmic.config",value,"");
@@ -5774,6 +5784,11 @@ int platform_switch_voice_call_device_post(void *platform,
 {
     struct platform_data *my_data = (struct platform_data *)platform;
     int acdb_rx_id, acdb_tx_id;
+    bool old_handset_route = my_data->voice_handset_route;
+
+    /* Do not apply a normal-handset limit to HAC, TTY, TMUS or other routes. */
+    my_data->voice_handset_route =
+            out_snd_device == SND_DEVICE_OUT_VOICE_HANDSET;
 
     if (my_data->acdb_send_voice_cal == NULL) {
         ALOGE("%s: dlsym error for acdb_send_voice_call", __func__);
@@ -5804,6 +5819,12 @@ int platform_switch_voice_call_device_post(void *platform,
             ALOGE("%s: Incorrect ACDB IDs (rx: %d tx: %d)", __func__,
                   acdb_rx_id, acdb_tx_id);
     }
+
+    /* The policy may retain the same normalized volume across a route switch. */
+    if (my_data->voice_handset_max_index > 0 &&
+        my_data->adev->mode == AUDIO_MODE_IN_CALL &&
+        old_handset_route != my_data->voice_handset_route)
+        voice_set_volume(my_data->adev, my_data->adev->voice.volume);
 
     return 0;
 }
@@ -5956,6 +5977,7 @@ int platform_set_voice_volume(void *platform, int volume)
     const char *mixer_ctl_name = "Voice Rx Gain";
     const char *mute_mixer_ctl_name = "Voice Rx Device Mute";
     int vol_index = 0, ret = 0;
+    bool rx_mute;
     long set_values[ ] = {0,
                           ALL_SESSION_VSID,
                           DEFAULT_VOLUME_RAMP_DURATION_MS};
@@ -5964,6 +5986,14 @@ int platform_set_voice_volume(void *platform, int volume)
     // 100 -> 5, 80 -> 4, 60 -> 3, 40 -> 2, 20 -> 1  0 -> 0
     // But this values don't changed in kernel. So, below change is need.
     vol_index = (int)percent_to_index(volume, MIN_VOL_INDEX, my_data->max_vol_index);
+    rx_mute = vol_index == my_data->max_vol_index;
+    if (my_data->voice_handset_max_index > 0 &&
+        my_data->voice_handset_route && adev->mode == AUDIO_MODE_IN_CALL) {
+        /* Keep every valid mapping; bound only unsupported quiet-end indices. */
+        vol_index = min(vol_index, my_data->voice_handset_max_index);
+        /* The calibration limit is an audible gain, not the mute sentinel. */
+        rx_mute = volume == 100;
+    }
     set_values[0] = vol_index;
 
     ctl = mixer_get_ctl_by_name(adev->mixer, mixer_ctl_name);
@@ -5975,12 +6005,8 @@ int platform_set_voice_volume(void *platform, int volume)
     ALOGV("%s: Setting voice volume index: %ld", __func__, set_values[0]);
     mixer_ctl_set_array(ctl, set_values, ARRAY_SIZE(set_values));
 
-    // Send mute command in case volume index is max since indexes are inverted
-    // for mixer controls.
-    if (vol_index == my_data->max_vol_index)
-        set_values[0] = 1;
-    else
-        set_values[0] = 0;
+    /* Preserve explicit mute independently of a calibrated audible limit. */
+    set_values[0] = rx_mute ? 1 : 0;
 
     ctl = mixer_get_ctl_by_name(adev->mixer, mute_mixer_ctl_name);
     if (!ctl) {
