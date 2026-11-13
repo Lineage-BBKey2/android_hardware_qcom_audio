@@ -2905,9 +2905,15 @@ bool configure_a2dp_encoder_format()
 #endif
         case CODEC_TYPE_AAC:
             ALOGD(" Received AAC encoder supported BT device");
-            bool is_aac_vbr_enabled =
+            /* This QTI DSP path rejects the optional AAC frame-control command.
+             * Keep the basic encoder configuration even on upgraded installations
+             * that retain old persistent frame/VBR control settings.
+             */
+            const bool qti_dsp_aac =
+                    property_get_bool("ro.vendor.audio.qti_a2dp_offload", false);
+            bool is_aac_vbr_enabled = !qti_dsp_aac &&
                     property_get_bool("persist.vendor.bt.aac_vbr_frm_ctl.enabled", false);
-            bool is_aac_frame_ctl_enabled =
+            bool is_aac_frame_ctl_enabled = !qti_dsp_aac &&
                     property_get_bool("persist.vendor.bt.aac_frm_ctl.enabled", false);
             if (is_aac_vbr_enabled)
                 is_configured = configure_aac_enc_format_v3((audio_aac_encoder_config_v3 *) codec_info);
