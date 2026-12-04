@@ -107,16 +107,16 @@ int compress_voip_in_get_buffer_size(struct stream_in *in);
 int compress_voip_start_output_stream(struct stream_out *out);
 int compress_voip_start_input_stream(struct stream_in *in);
 int compress_voip_close_output_stream(struct audio_stream *stream);
-int compress_voip_open_output_stream(struct stream_out *out);
+void compress_voip_configure_output(struct stream_out *out);
 int compress_voip_close_input_stream(struct audio_stream *stream);
-int compress_voip_open_input_stream(struct stream_in *in);
+void compress_voip_configure_input(struct stream_in *in);
 int compress_voip_set_volume(struct audio_device *adev, float volume);
 int compress_voip_set_mic_mute(struct audio_device *adev, bool state);
 bool compress_voip_pcm_prop_check();
 bool compress_voip_is_active(const struct audio_device *adev);
 bool compress_voip_is_format_supported(audio_format_t format);
 bool compress_voip_is_config_supported(struct audio_config *config);
-uint32_t compress_voip_get_session_rate(void);
+uint32_t compress_voip_get_playback_rate(void);
 bool compress_voip_is_started(struct audio_device *adev);
 
 static bool is_valid_call_state(int call_state)
@@ -866,21 +866,17 @@ int voice_extn_compress_voip_close_input_stream(struct audio_stream *stream)
     return ret;
 }
 
-int voice_extn_compress_voip_open_output_stream(struct stream_out *out)
+void voice_extn_compress_voip_configure_output(struct stream_out *out)
 {
-    int ret = -1;
     if (voice_extn_compress_voip_enabled)
-        ret = compress_voip_open_output_stream(out);
-    return ret;
+        compress_voip_configure_output(out);
 }
 
 
-int voice_extn_compress_voip_open_input_stream(struct stream_in *in)
+void voice_extn_compress_voip_configure_input(struct stream_in *in)
 {
-    int ret = -1;
     if (voice_extn_compress_voip_enabled)
-        ret = compress_voip_open_input_stream(in);
-    return ret;
+        compress_voip_configure_input(in);
 }
 
 int voice_extn_compress_voip_set_volume(struct audio_device *adev, float volume)
@@ -923,11 +919,11 @@ bool voice_extn_compress_voip_is_format_supported(audio_format_t format)
     return ret;
 }
 
-uint32_t voice_extn_compress_voip_get_session_rate(void)
+uint32_t voice_extn_compress_voip_get_playback_rate(void)
 {
     uint32_t ret = 0;
     if (voice_extn_compress_voip_enabled)
-        ret = compress_voip_get_session_rate();
+        ret = compress_voip_get_playback_rate();
     return ret;
 }
 

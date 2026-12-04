@@ -373,12 +373,8 @@ int compress_voip_in_get_buffer_size(struct stream_in *in)
         return COMPRESS_VOIP_IO_BUF_SIZE_NB;
 }
 
-int compress_voip_open_output_stream(struct stream_out *out)
+void compress_voip_configure_output(struct stream_out *out)
 {
-    int ret;
-
-    ALOGD("%s: enter", __func__);
-
     out->supported_channel_masks[0] = AUDIO_CHANNEL_OUT_MONO;
     out->channel_mask = AUDIO_CHANNEL_OUT_MONO;
     out->usecase = USECASE_COMPRESS_VOIP_CALL;
@@ -390,34 +386,10 @@ int compress_voip_open_output_stream(struct stream_out *out)
         out->config = pcm_config_voip_wb;
     else
         out->config = pcm_config_voip_nb;
-
-    voip_data.out_stream = out;
-    voip_data.out_stream_count++;
-    voip_data.sample_rate = out->sample_rate;
-    ret = voip_set_mode(out->dev, out->format);
-
-    ALOGV("%s: exit", __func__);
-    return ret;
 }
 
-int compress_voip_open_input_stream(struct stream_in *in)
+void compress_voip_configure_input(struct stream_in *in)
 {
-    int ret;
-
-    ALOGD("%s: enter", __func__);
-
-    if ((voip_data.sample_rate != 0) &&
-        (voip_data.sample_rate != in->config.rate)) {
-        ret = -ENOTSUP;
-        goto done;
-    } else {
-        voip_data.sample_rate = in->config.rate;
-    }
-
-    ret = voip_set_mode(in->dev, in->format);
-    if (ret < 0)
-        goto done;
-
     in->usecase = USECASE_COMPRESS_VOIP_CALL;
     if (in->config.rate == 48000)
         in->config = pcm_config_voip_fb;
@@ -427,19 +399,13 @@ int compress_voip_open_input_stream(struct stream_in *in)
         in->config = pcm_config_voip_wb;
     else
         in->config = pcm_config_voip_nb;
-
-    voip_data.in_stream_count++;
-
-done:
-    ALOGV("%s: exit, ret=%d", __func__, ret);
-    return ret;
 }
 
 int compress_voip_start_output_stream(struct stream_out *out)
 {
     int ret = 0;
     struct audio_device *adev = out->dev;
-    struct audio_usecase *uc_info;
+    struct stream_out *previous_output = voip_data.out_stream;
 
     ALOGD("%s: enter", __func__);
 
@@ -458,20 +424,22 @@ int compress_voip_start_output_stream(struct stream_out *out)
          }
     }
 
-    if (!voip_data.out_stream_count)
-        ret = compress_voip_open_output_stream(out);
+    ret = voip_set_mode(adev, out->format);
+    if (ret != 0)
+        goto error;
 
+    /* Publish only the stream that is starting, before choosing its route. */
+    voip_data.out_stream = out;
+    voip_data.out_stream_count++;
+    voip_data.sample_rate = out->sample_rate;
     ret = voip_start_call(adev, &out->config);
-    out->pcm = voip_data.pcm_rx;
-    uc_info = get_usecase_from_list(adev, USECASE_COMPRESS_VOIP_CALL);
-    if (uc_info) {
-        uc_info->stream.out = out;
-        assign_devices(&uc_info->device_list, &out->device_list);
-    } else {
-        ret = -EINVAL;
-        ALOGE("%s: exit(%d): failed to get use case info", __func__, ret);
+    if (ret != 0) {
+        voip_data.out_stream = previous_output;
+        voip_data.out_stream_count--;
+        voip_stop_call(adev);
         goto error;
     }
+    out->pcm = voip_data.pcm_rx;
 
 error:
     ALOGV("%s: exit: status(%d)", __func__, ret);
@@ -498,10 +466,17 @@ int compress_voip_start_input_stream(struct stream_in *in)
         goto error;
     }
 
-    if (!voip_data.in_stream_count)
-        ret = compress_voip_open_input_stream(in);
+    if (!voip_data.out_stream || voip_data.sample_rate != in->config.rate) {
+        ret = -ENOTSUP;
+        goto error;
+    }
 
+    voip_data.in_stream_count++;
     ret = voip_start_call(adev, &in->config);
+    if (ret != 0) {
+        voip_data.in_stream_count--;
+        goto error;
+    }
     in->pcm = voip_data.pcm_tx;
 
 error:
@@ -516,18 +491,24 @@ int compress_voip_close_output_stream(struct audio_stream *stream)
     int ret = 0;
 
     ALOGD("%s: enter", __func__);
-    if (voip_data.out_stream_count > 0) {
-        voip_data.out_stream_count--;
-        ret = voip_stop_call(adev);
-        /* Only drop the cached pointer when the stream being closed is the one
-         * it refers to. AudioFlinger can keep several VoIP output streams alive
-         * at once while a route change is in flight, and clearing this
-         * unconditionally makes voip_start_call() below fail to hand the active
-         * stream to the usecase (see uc_info->stream.out assignments), leaving
-         * the usecase pointing at freed memory. */
-        if (voip_data.out_stream == out)
-            voip_data.out_stream = NULL;
+    if (out->pcm) {
         out->pcm = NULL;
+        voip_data.out_stream_count--;
+        if (voip_data.out_stream == out) {
+            struct listnode *node;
+
+            voip_data.out_stream = NULL;
+            list_for_each(node, &adev->active_outputs_list) {
+                streams_output_ctxt_t *ctxt = node_to_item(node, streams_output_ctxt_t, list);
+                struct stream_out *candidate = ctxt->output;
+
+                if (candidate->usecase == USECASE_COMPRESS_VOIP_CALL && candidate->pcm) {
+                    voip_data.out_stream = candidate;
+                    break;
+                }
+            }
+        }
+        ret = voip_stop_call(adev);
     }
 
     ALOGV("%s: exit: status(%d)", __func__, ret);
@@ -542,10 +523,10 @@ int compress_voip_close_input_stream(struct audio_stream *stream)
 
     ALOGD("%s: enter", __func__);
 
-    if(voip_data.in_stream_count > 0) {
-       voip_data.in_stream_count--;
-       status = voip_stop_call(adev);
-       in->pcm = NULL;
+    if (in->pcm) {
+        in->pcm = NULL;
+        voip_data.in_stream_count--;
+        status = voip_stop_call(adev);
     }
 
     ALOGV("%s: exit: status(%d)", __func__, status);
@@ -656,17 +637,14 @@ bool compress_voip_is_started(struct audio_device *adev)
     return ret;
 }
 
-/* athena: the rate the vocoder session is actually running at, 0 when idle.
- * adev_open_input_stream needs it to negotiate the capture rate down to the
- * session instead of being pushed onto the PCM path - see audio_hw.c. */
-uint32_t compress_voip_get_session_rate(void)
+/* The HAL holds adev->lock while checking the active playback rate. */
+uint32_t compress_voip_get_playback_rate(void)
 {
-    return voip_data.sample_rate;
+    return voip_data.out_stream ? voip_data.sample_rate : 0;
 }
 
 static int voip_stop_call(struct audio_device *adev)
 {
-    int ret = 0;
     struct audio_usecase *uc_info;
     struct listnode *node;
     struct stream_out *out = NULL;
@@ -677,11 +655,9 @@ static int voip_stop_call(struct audio_device *adev)
     if (!voip_data.out_stream_count && !voip_data.in_stream_count) {
         voip_data.sample_rate = 0;
         uc_info = get_usecase_from_list(adev, USECASE_COMPRESS_VOIP_CALL);
-        if (uc_info == NULL) {
-            ALOGE("%s: Could not find the usecase (%d) in the list",
-                  __func__, USECASE_COMPRESS_VOIP_CALL);
-            return -EINVAL;
-        }
+        if (uc_info == NULL)
+            return 0;
+
         voice_set_sidetone(adev, uc_info->out_snd_device, false);
 
         /* 1. Close the PCM devices */
@@ -707,7 +683,7 @@ static int voip_stop_call(struct audio_device *adev)
         // restore device for other active usecases
         list_for_each(node, &adev->usecase_list) {
             uc_info = node_to_item(node, struct audio_usecase, list);
-            out = uc_info->stream.out;
+            out = uc_info->type == PCM_PLAYBACK ? uc_info->stream.out : NULL;
             if (out && adev->adm_register_output_stream
                     && adev->adm_on_routing_change) {
                 adev->adm_register_output_stream(adev->adm_data,
@@ -719,16 +695,16 @@ static int voip_stop_call(struct audio_device *adev)
             select_devices(adev, uc_info->id);
         }
     } else {
-        ALOGV("%s: unexpected because out_stream_count=%d, in_stream_count=%d",
-               __func__, voip_data.out_stream_count, voip_data.in_stream_count);
         uc_info = get_usecase_from_list(adev, USECASE_COMPRESS_VOIP_CALL);
-        if (uc_info && !voip_data.out_stream_count)
-            uc_info->stream.out = adev->primary_output;
-        ret = -EINVAL;
+        out = voip_data.out_stream ? voip_data.out_stream : adev->primary_output;
+        if (uc_info && uc_info->stream.out != out) {
+            uc_info->stream.out = out;
+            if (out)
+                select_devices(adev, uc_info->id);
+        }
     }
 
-    ALOGV("%s: exit: status(%d)", __func__, ret);
-    return ret;
+    return 0;
 }
 
 static int voip_start_call(struct audio_device *adev,
@@ -787,10 +763,9 @@ static int voip_start_call(struct audio_device *adev,
         voip_data.pcm_tx = pcm_open(adev->snd_card,
                                     pcm_dev_tx_id,
                                     PCM_IN|PCM_MONOTONIC, voip_config);
-        if (voip_data.pcm_tx && !pcm_is_ready(voip_data.pcm_tx)) {
-            ALOGE("%s: %s", __func__, pcm_get_error(voip_data.pcm_tx));
-            pcm_close(voip_data.pcm_tx);
-            voip_data.pcm_tx = NULL;
+        if (!voip_data.pcm_tx || !pcm_is_ready(voip_data.pcm_tx)) {
+            ALOGE("%s: cannot open VoIP capture PCM: %s", __func__,
+                  voip_data.pcm_tx ? pcm_get_error(voip_data.pcm_tx) : "no PCM");
             ret = -EIO;
             goto error_start_voip;
         }
@@ -800,14 +775,9 @@ static int voip_start_call(struct audio_device *adev,
         voip_data.pcm_rx = pcm_open(adev->snd_card,
                                     pcm_dev_rx_id,
                                     flags, voip_config);
-        if (voip_data.pcm_rx && !pcm_is_ready(voip_data.pcm_rx)) {
-            ALOGE("%s: %s", __func__, pcm_get_error(voip_data.pcm_rx));
-            pcm_close(voip_data.pcm_rx);
-            voip_data.pcm_rx = NULL;
-            if (voip_data.pcm_tx) {
-                pcm_close(voip_data.pcm_tx);
-                voip_data.pcm_tx = NULL;
-            }
+        if (!voip_data.pcm_rx || !pcm_is_ready(voip_data.pcm_rx)) {
+            ALOGE("%s: cannot open VoIP playback PCM: %s", __func__,
+                  voip_data.pcm_rx ? pcm_get_error(voip_data.pcm_rx) : "no PCM");
             ret = -EIO;
             goto error_start_voip;
         }
@@ -829,8 +799,6 @@ static int voip_start_call(struct audio_device *adev,
     return 0;
 
 error_start_voip:
-    voip_stop_call(adev);
-
     ALOGV("%s: exit: status(%d)", __func__, ret);
     return ret;
 }

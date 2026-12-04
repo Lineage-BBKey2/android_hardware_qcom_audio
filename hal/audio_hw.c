@@ -4696,6 +4696,50 @@ static uint64_t get_actual_pcm_frames_rendered(struct stream_out *out, struct ti
     return actual_frames_rendered;
 }
 
+static void configure_pcm_voip_output(struct stream_out *out)
+{
+    out->usecase = USECASE_AUDIO_PLAYBACK_VOIP;
+    out->format = AUDIO_FORMAT_PCM_16_BIT;
+    out->config = default_pcm_config_voip_copp;
+    out->config.rate = out->sample_rate;
+    out->config.channels = audio_channel_count_from_out_mask(out->channel_mask);
+
+    size_t frame_size = audio_bytes_per_sample(out->format) * out->config.channels;
+    if (frame_size) {
+        out->config.period_size = get_stream_buffer_size(DEFAULT_VOIP_BUF_DURATION_MS,
+                out->sample_rate, out->format, out->config.channels, false) / frame_size;
+        out->config.avail_min = out->config.period_size;
+    } else {
+        ALOGW("%s: frame size is 0 for format %#x", __func__, out->format);
+    }
+}
+
+/* Called under adev->lock, with neither PCM path started on this stream. */
+static void configure_voip_output_for_start(struct stream_out *out)
+{
+    struct audio_config config = {
+        .sample_rate = out->sample_rate,
+        .channel_mask = out->channel_mask,
+        .format = out->format,
+    };
+
+    /* Capture may have started first and selected the PCM path. */
+    if (out->dev->pcm_voip_inputs || !voice_extn_compress_voip_is_config_supported(&config)) {
+        configure_pcm_voip_output(out);
+        /* A track that already chose software volume needs unity PCM gain. */
+        pthread_mutex_lock(&out->latch_lock);
+        if (out->volume_l == INVALID_OUT_VOLUME && out->volume_r == INVALID_OUT_VOLUME) {
+            out->volume_l = out->volume_r = 1.0f;
+            out->app_type_cfg.gain[0] = out->app_type_cfg.gain[1] = VOIP_PLAYBACK_VOLUME_MAX;
+        }
+        pthread_mutex_unlock(&out->latch_lock);
+    } else {
+        voice_extn_compress_voip_configure_output(out);
+    }
+
+    out->kernel_buffer_size = out->config.period_size * out->config.period_count;
+}
+
 static uint32_t out_get_sample_rate(const struct audio_stream *stream)
 {
     struct stream_out *out = (struct stream_out *)stream;
@@ -6133,10 +6177,16 @@ static ssize_t out_write(struct audio_stream_out *stream, const void *buffer,
         const int64_t startNs = systemTime(SYSTEM_TIME_MONOTONIC);
 
         pthread_mutex_lock(&adev->lock);
-        if (out->usecase == USECASE_COMPRESS_VOIP_CALL)
+        if (out->compress_voip_candidate)
+            configure_voip_output_for_start(out);
+        if (out->usecase == USECASE_COMPRESS_VOIP_CALL) {
             ret = voice_extn_compress_voip_start_output_stream(out);
-        else
+        } else if (out->usecase == USECASE_AUDIO_PLAYBACK_VOIP &&
+                   get_usecase_from_list(adev, out->usecase)) {
+            ret = -EAGAIN;
+        } else {
             ret = start_output_stream(out);
+        }
 
         if (ret == 0)
             amplifier_output_stream_start(stream,
@@ -7248,6 +7298,55 @@ static void in_snd_mon_cb(void * stream, struct str_parms * parms)
     return;
 }
 
+/* Track the input path from setup to close, including intervals in standby.
+ * Caller holds adev->lock.
+ */
+static void reserve_pcm_voip_input(struct stream_in *in, bool reserve)
+{
+    if (in->pcm_voip_reserved == reserve)
+        return;
+
+    if (reserve)
+        in->dev->pcm_voip_inputs++;
+    else
+        in->dev->pcm_voip_inputs--;
+    in->pcm_voip_reserved = reserve;
+}
+
+static void configure_pcm_voip_input(struct stream_in *in)
+{
+    const unsigned int rate = in->config.rate;
+
+    in->usecase = USECASE_AUDIO_RECORD_VOIP;
+    in->config = default_pcm_config_voip_copp;
+    in->config.rate = rate;
+    in->config.period_size = VOIP_IO_BUF_SIZE(rate, DEFAULT_VOIP_BUF_DURATION_MS,
+                                              DEFAULT_VOIP_BIT_DEPTH_BYTE) / 2;
+    in->config.avail_min = in->config.period_size;
+}
+
+/* Called with the input stream and device locks held. */
+static void keep_voip_input_paired(struct stream_in *in)
+{
+    struct audio_device *adev = in->dev;
+
+    if (voice_extn_compress_voip_get_playback_rate() == in->config.rate)
+        return;
+
+    /* Playback stopped or moved to the mixer. Keep the negotiated capture
+     * format, and let any subsequent dedicated playback use PCM as well.
+     */
+    if (!in->standby) {
+        if (adev->adm_deregister_stream)
+            adev->adm_deregister_stream(adev->adm_data, in->capture_handle);
+        amplifier_input_stream_standby(&in->stream);
+        voice_extn_compress_voip_close_input_stream(&in->stream.common);
+        in->standby = true;
+    }
+    configure_pcm_voip_input(in);
+    reserve_pcm_voip_input(in, true);
+}
+
 int route_input_stream(struct stream_in *in,
                        struct listnode *devices,
                        audio_source_t source)
@@ -7261,18 +7360,9 @@ int route_input_stream(struct stream_in *in,
     /* no audio source uses val == 0 */
     if ((in->source != source) && (source != AUDIO_SOURCE_DEFAULT)) {
         in->source = source;
-        if ((in->source == AUDIO_SOURCE_VOICE_COMMUNICATION) &&
-            (in->dev->mode == AUDIO_MODE_IN_COMMUNICATION) &&
-            (voice_extn_compress_voip_is_format_supported(in->format)) &&
-            (in->config.rate == 8000 || in->config.rate == 16000 ||
-             in->config.rate == 32000 || in->config.rate == 48000 ) &&
-            (audio_channel_count_from_in_mask(in->channel_mask) == 1)) {
-            ret = voice_extn_compress_voip_open_input_stream(in);
-            if (ret != 0) {
-                ALOGE("%s: Compress voip input cannot be opened, error:%d",
-                      __func__, ret);
-            }
-        }
+        /* Routing a live PCM stream must not silently promote it to DSP. */
+        reserve_pcm_voip_input(in, source == AUDIO_SOURCE_VOICE_COMMUNICATION &&
+                in->usecase != USECASE_COMPRESS_VOIP_CALL);
     }
 
     if (!compare_devices(&in->device_list, devices) && !list_empty(devices) &&
@@ -7496,10 +7586,18 @@ static ssize_t in_read(struct audio_stream_in *stream, void *buffer,
         return bytes_read;
     }
 
+    if (!in->standby && in->usecase == USECASE_COMPRESS_VOIP_CALL) {
+        pthread_mutex_lock(&adev->lock);
+        keep_voip_input_paired(in);
+        pthread_mutex_unlock(&adev->lock);
+    }
+
     if (in->standby) {
         const int64_t startNs = systemTime(SYSTEM_TIME_MONOTONIC);
 
         pthread_mutex_lock(&adev->lock);
+        if (in->usecase == USECASE_COMPRESS_VOIP_CALL)
+            keep_voip_input_paired(in);
         if (in->usecase == USECASE_COMPRESS_VOIP_CALL)
             ret = voice_extn_compress_voip_start_input_stream(in);
         else
@@ -8286,49 +8384,21 @@ int adev_open_output_stream(struct audio_hw_device *dev,
         ALOGV("%s: car_audio_stream %x", __func__, out->car_audio_stream);
     }
 
-    /* Check for VOIP usecase */
+    /* Configure the port here. The first write decides which path owns it. */
     if (is_voip_rx) {
-        /* athena: if compress VoIP cannot take this config (rate/channels,
-         * or a session already runs at another rate), use the PCM VoIP
-         * path (audio-playback-voip) instead of plain low-latency. */
-        if (!voice_extn_is_compress_voip_supported() ||
-            !voice_extn_compress_voip_is_config_supported(config)) {
-            if (out->sample_rate == 8000 || out->sample_rate == 16000 ||
-             out->sample_rate == 32000 || out->sample_rate == 48000) {
-                out->channel_mask = config->channel_mask;
-                out->usecase = USECASE_AUDIO_PLAYBACK_VOIP;
-                out->format = AUDIO_FORMAT_PCM_16_BIT;
-                out->volume_l = INVALID_OUT_VOLUME;
-                out->volume_r = INVALID_OUT_VOLUME;
+        struct audio_config voip_config = *config;
 
-                out->config = default_pcm_config_voip_copp;
-                out->config.rate = out->sample_rate;
-                uint32_t channel_count =
-                        audio_channel_count_from_out_mask(out->channel_mask);
-                out->config.channels = channel_count;
-
-                uint32_t buffer_size = get_stream_buffer_size(DEFAULT_VOIP_BUF_DURATION_MS,
-                                                              out->sample_rate, out->format,
-                                                              channel_count, false);
-                uint32_t frame_size = audio_bytes_per_sample(out->format) * channel_count;
-                if (frame_size != 0)
-                    out->config.period_size = buffer_size / frame_size;
-                else
-                    ALOGW("%s: frame size is 0 for format %#x", __func__, out->format);
-            }
-        } else {
-                /* athena: the stream carries AUDIO_OUTPUT_FLAG_VOIP_RX, which the
-                 * policy only sets for VOICE_COMMUNICATION usage, so do not gate
-                 * compress VoIP on the audio mode: apps (Telegram) flip the mode
-                 * NORMAL -> IN_COMMUNICATION around re-opening the stream and the
-                 * old fallback to the primary output failed with EEXIST while the
-                 * compress input alone started a half voice session. */
-                ret = voice_extn_compress_voip_open_output_stream(out);
-                if (ret != 0) {
-                    ALOGE("%s: Compress voip output cannot be opened, error:%d",
-                          __func__, ret);
-                    goto error_open;
-                }
+        out->volume_l = INVALID_OUT_VOLUME;
+        out->volume_r = INVALID_OUT_VOLUME;
+        pthread_mutex_lock(&adev->lock);
+        out->compress_voip_candidate = voice_extn_compress_voip_is_config_supported(&voip_config);
+        pthread_mutex_unlock(&adev->lock);
+        if (out->compress_voip_candidate) {
+            voice_extn_compress_voip_configure_output(out);
+        } else if (out->sample_rate == 8000 || out->sample_rate == 16000 ||
+                   out->sample_rate == 32000 || out->sample_rate == 48000) {
+            out->channel_mask = config->channel_mask;
+            configure_pcm_voip_output(out);
         }
     } else if (audio_is_linear_pcm(out->format) &&
         out->flags == AUDIO_OUTPUT_FLAG_NONE && is_usb_dev) {
@@ -9035,16 +9105,7 @@ void adev_close_output_stream(struct audio_hw_device *dev __unused,
         out->ip_hdlr_handle = NULL;
     }
 
-    if (out->usecase == USECASE_COMPRESS_VOIP_CALL) {
-        pthread_mutex_lock(&adev->lock);
-        ret = voice_extn_compress_voip_close_output_stream(&stream->common);
-        out->started = 0;
-        pthread_mutex_unlock(&adev->lock);
-        if(ret != 0)
-            ALOGE("%s: Compress voip output cannot be closed, error:%d",
-                  __func__, ret);
-    } else
-        out_standby(&stream->common);
+    out_standby(&stream->common);
 
     if (is_offload_usecase(out->usecase)) {
         audio_extn_dts_remove_state_notifier_node(out->usecase);
@@ -9657,90 +9718,34 @@ static bool adev_input_allow_hifi_record(struct audio_device *adev,
     return allowed;
 }
 
+/* Caller holds adev->lock. Only a running DSP output may negotiate capture. */
 static int adev_update_voice_comm_input_stream(struct stream_in *in,
                                                struct audio_config *config)
 {
-    bool valid_rate = (config->sample_rate == 8000 ||
-                       config->sample_rate == 16000 ||
-                       config->sample_rate == 32000 ||
-                       config->sample_rate == 48000);
-    bool valid_ch = audio_channel_count_from_in_mask(in->channel_mask) == 1;
+    const uint32_t playback_rate = voice_extn_compress_voip_get_playback_rate();
+    const bool valid_rate = (config->sample_rate == 8000 ||
+                             config->sample_rate == 16000 ||
+                             config->sample_rate == 32000 ||
+                             config->sample_rate == 48000);
+    const bool mono = audio_channel_count_from_in_mask(in->channel_mask) == 1;
+    struct audio_config vocoder_config = *config;
 
-    /* athena: keep capture on the same rate as the vocoder session.
-     *
-     * The voip_rx mixPort declares 16000 only, so playback pins the session to
-     * 16 kHz, but "primary input" offers every rate and the client asks for
-     * 48000.  compress_voip_is_config_supported() then refuses the stream
-     * (it insists the rate equals the running session), capture falls back to
-     * the PCM path, and the call ends up split across two paths - usecase 43
-     * downlink against usecase 34 uplink, which deadlock on the shared use
-     * case and kill the microphone.
-     *
-     * Instead of refusing, propose the session rate back to AudioFlinger:
-     * returning BAD_VALUE with a modified config makes AudioHwDevice reopen
-     * the stream with it (AudioHwDevice.cpp:126) and resample for the client.
-     * persist.vendor.audio.voip.force_rate overrides the session rate, which
-     * also covers the case where capture is opened before playback and would
-     * otherwise be the one to fix the session at 48 kHz. */
-    uint32_t voip_rate = (uint32_t)property_get_int32(
-                                 "persist.vendor.audio.voip.force_rate", 0);
-    if (voip_rate != 0 && voip_rate != 8000 && voip_rate != 16000) {
-        ALOGW("%s: ignoring unsupported forced VoIP rate %u", __func__, voip_rate);
-        voip_rate = 0;
-    }
-    if (voip_rate == 0)
-        voip_rate = voice_extn_compress_voip_get_session_rate();
-
-    if (voice_extn_is_compress_voip_supported() && voip_rate != 0 &&
-        voip_rate != config->sample_rate && valid_ch &&
-        voice_extn_compress_voip_is_format_supported(in->format)) {
-        struct audio_config voip_config = *config;
-        voip_config.sample_rate = voip_rate;
-
-        /* Negotiate only an eligible vocoder configuration. If the cap or
-         * session rejects it, preserve the client's PCM capture rate.
-         */
-        if (voice_extn_compress_voip_is_config_supported(&voip_config)) {
+    vocoder_config.sample_rate = playback_rate;
+    if (playback_rate && mono && voice_extn_compress_voip_is_config_supported(&vocoder_config)) {
+        if (config->sample_rate != playback_rate) {
             ALOGD("%s: proposing %u Hz vocoder capture for %u Hz client",
-                  __func__, voip_rate, config->sample_rate);
-            config->sample_rate = voip_rate;
+                  __func__, playback_rate, config->sample_rate);
+            config->sample_rate = playback_rate;
             return -EINVAL;
         }
-    }
 
-    /* athena: see adev_open_output_stream - compress VoIP only when the
-     * config is supported, else the PCM VoIP record path. */
-    if(!voice_extn_is_compress_voip_supported() ||
-       !voice_extn_compress_voip_is_config_supported(config)) {
-        if (valid_rate && valid_ch) {
-        in->usecase = USECASE_AUDIO_RECORD_VOIP;
-        in->config = default_pcm_config_voip_copp;
-        in->config.period_size = VOIP_IO_BUF_SIZE(in->sample_rate,
-                                                  DEFAULT_VOIP_BUF_DURATION_MS,
-                                                  DEFAULT_VOIP_BIT_DEPTH_BYTE)/2;
-        } else {
-            ALOGW("%s No valid input in voip, use defaults"
-                   "sample rate %u, channel mask 0x%X",
-                   __func__, config->sample_rate, in->channel_mask);
-        }
-        in->config.rate = config->sample_rate;
-        in->sample_rate = config->sample_rate;
+        voice_extn_compress_voip_configure_input(in);
     } else {
-        //XXX needed for voice_extn_compress_voip_open_input_stream
-        in->config.rate = config->sample_rate;
-        if ((in->dev->mode == AUDIO_MODE_IN_COMMUNICATION ||
-             in->source == AUDIO_SOURCE_VOICE_COMMUNICATION ||
-             voice_extn_compress_voip_is_active(in->dev)) &&
-            (voice_extn_compress_voip_is_format_supported(in->format)) &&
-            valid_rate && valid_ch) {
-            voice_extn_compress_voip_open_input_stream(in);
-            // update rate entries to match config from AF
-            in->config.rate = config->sample_rate;
-            in->sample_rate = config->sample_rate;
-        } else {
-            ALOGW("%s compress voip not active, use defaults", __func__);
-        }
+        if (valid_rate && mono && in->format == AUDIO_FORMAT_PCM_16_BIT)
+            configure_pcm_voip_input(in);
+        reserve_pcm_voip_input(in, true);
     }
+    in->sample_rate = in->config.rate;
     return 0;
 }
 
@@ -10108,7 +10113,9 @@ static int adev_open_input_stream(struct audio_hw_device *dev,
 
             if (in->source == AUDIO_SOURCE_VOICE_COMMUNICATION) {
                 /* optionally use VOIP usecase depending on config(s) */
+                pthread_mutex_lock(&adev->lock);
                 ret = adev_update_voice_comm_input_stream(in, config);
+                pthread_mutex_unlock(&adev->lock);
             }
 
             if (ret) {
@@ -10196,11 +10203,11 @@ static int adev_open_input_stream(struct audio_hw_device *dev,
     return ret;
 
 err_open:
-    if (in->usecase == USECASE_AUDIO_RECORD) {
-        pthread_mutex_lock(&adev->lock);
+    pthread_mutex_lock(&adev->lock);
+    reserve_pcm_voip_input(in, false);
+    if (in->usecase == USECASE_AUDIO_RECORD)
         adev->pcm_record_uc_state = 0;
-        pthread_mutex_unlock(&adev->lock);
-    }
+    pthread_mutex_unlock(&adev->lock);
     free(in);
     *stream_in = NULL;
     return ret;
@@ -10263,6 +10270,7 @@ static void adev_close_input_stream(struct audio_hw_device *dev,
     pthread_mutex_destroy(&in->pre_lock);
 
     pthread_mutex_lock(&adev->lock);
+    reserve_pcm_voip_input(in, false);
     if (in->usecase == USECASE_AUDIO_RECORD) {
         adev->pcm_record_uc_state = 0;
     }

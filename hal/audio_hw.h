@@ -431,6 +431,7 @@ struct stream_out {
     struct compr_config compr_config;
     struct pcm *pcm;
     struct compress *compr;
+    bool compress_voip_candidate;
     int standby;
     int pcm_device_id;
     unsigned int sample_rate;
@@ -541,6 +542,7 @@ struct stream_in {
     pthread_mutex_t pre_lock; /* acquire before lock to avoid DOS by playback thread */
     struct pcm_config config;
     struct pcm *pcm;
+    bool pcm_voip_reserved;
     int standby;
     int source;
     int pcm_device_id;
@@ -728,6 +730,7 @@ struct audio_device {
     void *extspk;
     unsigned int offload_usecases_state;
     unsigned int pcm_record_uc_state;
+    unsigned int pcm_voip_inputs; /* guarded by lock, includes pending opens */
     void *visualizer_lib;
     int (*visualizer_start_output)(audio_io_handle_t, int);
     int (*visualizer_stop_output)(audio_io_handle_t, int);

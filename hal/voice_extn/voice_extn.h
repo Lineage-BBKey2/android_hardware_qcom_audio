@@ -45,10 +45,10 @@ void voice_extn_out_get_parameters(struct stream_out *out,
 int voice_extn_check_and_set_incall_music_usecase(struct audio_device *adev,
                                                   struct stream_out *out);
 int voice_extn_compress_voip_close_output_stream(struct audio_stream *stream);
-int voice_extn_compress_voip_open_output_stream(struct stream_out *out);
+void voice_extn_compress_voip_configure_output(struct stream_out *out);
 
 int voice_extn_compress_voip_close_input_stream(struct audio_stream *stream);
-int voice_extn_compress_voip_open_input_stream(struct stream_in *in);
+void voice_extn_compress_voip_configure_input(struct stream_in *in);
 
 int voice_extn_compress_voip_out_get_buffer_size(struct stream_out *out);
 int voice_extn_compress_voip_in_get_buffer_size(struct stream_in *in);
@@ -76,7 +76,7 @@ bool voice_extn_compress_voip_pcm_prop_check();
 bool voice_extn_compress_voip_is_active(const struct audio_device *adev);
 bool voice_extn_compress_voip_is_format_supported(audio_format_t format);
 bool voice_extn_compress_voip_is_config_supported(struct audio_config *config);
-uint32_t voice_extn_compress_voip_get_session_rate(void);
+uint32_t voice_extn_compress_voip_get_playback_rate(void);
 bool voice_extn_compress_voip_is_started(struct audio_device *adev);
 void voice_extn_feature_init();
 void dynamic_ecns_feature_init(bool is_feature_enabled);
