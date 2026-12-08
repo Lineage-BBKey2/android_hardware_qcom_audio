@@ -1373,6 +1373,18 @@ int audio_extn_utils_get_app_sample_rate_for_device(
                                                  &usecase->stream.in->app_type_cfg.sample_rate);
             }
             sample_rate = usecase->stream.in->app_type_cfg.sample_rate;
+            if (usecase->id == USECASE_AUDIO_RECORD_VOIP && sample_rate == 16000 &&
+                snd_device == SND_DEVICE_IN_SPEAKER_DMIC_AEC_NS &&
+                property_get_bool("ro.vendor.audio.voip.speaker_cal_48k", false)) {
+                struct audio_backend_cfg backend_cfg = {0};
+
+                /* Match the speakerphone processing and calibration to the
+                 * 48 kHz mic backend while preserving the PCM stream rate.
+                 */
+                if (platform_get_codec_backend_cfg(adev, snd_device, &backend_cfg) == 0 &&
+                    backend_cfg.sample_rate == CODEC_BACKEND_DEFAULT_SAMPLE_RATE)
+                    sample_rate = backend_cfg.sample_rate;
+            }
         } else if (usecase->id == USECASE_AUDIO_SPKR_CALIB_TX) {
             if ((property_get("vendor.audio.spkr_prot.tx.sampling_rate", value, NULL) > 0))
                 sample_rate = atoi(value);
